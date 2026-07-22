@@ -1,0 +1,11 @@
+target/
+Cargo.lock
+
+# Editor
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
