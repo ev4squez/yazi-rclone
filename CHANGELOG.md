@@ -2,6 +2,21 @@
 
 Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-07-21
+
+### Fixed
+- Plugin Lua reescrito bajo la API real de Yazi 26.x. El plugin v0.1.1
+  era una librería de funciones que Yazi no sabía cómo invocar (lo
+  cargaba, pero no había `entry` para mostrar nada). Ahora sigue el
+  patrón canónico `return { entry = function(_, job) ... end }`.
+
+### Added
+- Daemon: endpoint `GET /remotes-lines` (text/plain con `nombre\ttipo`
+  por línea). Permite a clientes sin parser JSON (ej. plugin Lua)
+  consumir la lista de remotos sin pelearse con la sintaxis JSON.
+- Plugin Lua: usa `Command` (expuesto por Yazi) en vez de `ya.spawn`.
+- User config: nuevo keymap `c-r` para listar remotos.
+
 ## [0.1.1] - 2026-07-21
 
 ### Fixed
