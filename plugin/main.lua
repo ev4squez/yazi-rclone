@@ -239,8 +239,19 @@ local function show_remotes()
     return notify("info", "yazi-rclone", "No hay remotos configurados en rclone", 3)
   end
 
+  -- También consultamos el cache para mostrar el resumen ☁/✓ al final.
+  -- body de /cache: {"count":N,"total_bytes":N,"entries":[...]}
+  local cache_summary = ""
+  local cache_code, cache_body = http_get(sock, "/cache")
+  if cache_code == 200 then
+    local count = tonumber(cache_body:match('"count"%s*:%s*(%d+)'))
+    if count then
+      cache_summary = string.format("\n  ✓ %d archivos cacheados localmente", count)
+    end
+  end
+
   local header = string.format("%s — %d remoto(s):", rclone_version, n)
-  notify("info", "yazi-rclone", header .. "\n" .. table.concat(lines, "\n"), 8)
+  notify("info", "yazi-rclone", header .. "\n" .. table.concat(lines, "\n") .. cache_summary, 8)
 end
 
 local function show_version()
