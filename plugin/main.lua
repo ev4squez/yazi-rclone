@@ -173,6 +173,38 @@ local function glyph_for(kind)
   return "?"
 end
 
+-- Estado: el último kind detectado (entre llamadas de `ls`).
+-- Cuando entrás a `onedriver:/` por primera vez, lo guardamos. Mientras
+-- navegás sub-carpetas, el header hereda ese kind.
+LAST_KIND = LAST_KIND or nil
+LAST_REMOTE = LAST_REMOTE or nil
+
+local function remote_kind_for(remote_name)
+  -- Pregunta al daemon por /remotes y devuelve el kind del remote_name.
+  -- Cachea en LAST_KIND para llamadas siguientes.
+  local sock = socket_path()
+  if not ensure_daemon(sock) then return nil end
+  local code, body = http_get(sock, "/remotes-lines")
+  if code ~= 200 then return nil end
+  for ln in body:gmatch("[^\r\n]+") do
+    local name, kind = ln:match("^([^\t]+)\t(.*)$")
+    if not name then name = ln end
+    if name == remote_name then
+      LAST_KIND = kind
+      LAST_REMOTE = remote_name
+      return kind
+    end
+  end
+  return nil
+end
+
+-- Extrae el remote_name de un path rclone tipo "mi_drive:/Documents/foo".
+local function split_remote_path(remote_path)
+  local remote, sub = remote_path:match("^([^:]+):(.*)$")
+  if not remote then return remote_path, "" end
+  return remote, sub or ""
+end
+
 -- ---------- comando principal -----------------------------------------------
 
 local function show_remotes()
@@ -239,19 +271,24 @@ local function show_ls(remote_path)
   if not remote_path:find(":", 1, true) then
     return fail("path inválido: debe ser de la forma <remote>:<path> (ej. 'mi_drive:/Documents')")
   end
-  local sock = socket_path()
-  if not ensure_daemon(sock) then return fail("daemon no disponible") end
+  local socket = socket_path()
+  if not ensure_daemon(socket) then return fail("daemon no disponible") end
 
-  -- El endpoint /ls-lines/<remote>:<path> espera la forma nativa rclone.
-  -- Solo URL-encodear % (que aparezca en el path) y espacios.
-  -- NO tocar ':' ni '/' porque ':' separa remote de path y rclone los
-  -- interpreta literales.
+  -- /ls-lines/:remote:/path  → usa path URL-encoded (espacios, /, :)
   local encoded = remote_path:gsub("%%", "%%25"):gsub(" ", "%%20")
-  local code, body = http_get(sock, "/ls-lines/" .. encoded)
+  local code, body = http_get(socket, "/ls-lines/" .. encoded)
   if code ~= 200 then
     local err = body:match('"error"%s*:%s*"([^"]+)"') or body:sub(1, 80)
     return fail("/ls devolvio %d: %s", code, err)
   end
+
+  -- Detectamos el kind del backend para el glyph del header.
+  local remote_name = split_remote_path(remote_path)
+  local kind = LAST_KIND
+  if not kind or LAST_REMOTE ~= remote_name then
+    kind = remote_kind_for(remote_name)
+  end
+  local header_glyph = glyph_for(kind or "")
 
   local lines = {}
   local n_dir, n_file = 0, 0
@@ -280,8 +317,8 @@ local function show_ls(remote_path)
     return notify("info", "yazi-rclone", remote_path .. " (directorio vacío)", 3)
   end
 
-  local header = string.format("%s — %d entradas (%d dirs, %d archivos)",
-    remote_path, n_dir + n_file, n_dir, n_file)
+  local header = string.format("%s %s — %d entradas (%d dirs, %d archivos)",
+    header_glyph, remote_path, n_dir + n_file, n_dir, n_file)
   local preview = table.concat(lines, "\n")
   if #preview > 1500 then
     preview = preview:sub(1, 1500) .. "\n  ... (truncado, hay más)"

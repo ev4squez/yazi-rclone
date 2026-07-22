@@ -2,6 +2,16 @@
 
 Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-07-21
+
+### Added
+- Plugin Lua: glifos Unicode tambien en `ls <remote>:<path>`. Antes solo
+  aparecía en la lista de remotos (`c-r`). Ahora cualquier navegación
+  hereda el glyph del backend (☁ para onedrive, ⌬ para sftp, etc.).
+- Plugin Lua: estado `LAST_KIND`/`LAST_REMOTE` para recordar el kind
+  entre llamadas (no se reinicia entre dos `ls` consecutivos del
+  mismo backend).
+
 ## [0.2.0] - 2026-07-21
 
 ### Added
