@@ -2,6 +2,21 @@
 
 Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-07-21
+
+### Fixed
+- **Keymap `c-l`**: el plugin Lua fallaba con `pasame el path como
+  argumento` porque `ya.input()` no está disponible en `entry()` desde
+  plugins de Yazi 26.x. Reemplazamos por invocación directa al binario
+  via shell: `c-l` → `yazi-rclone ls onedriver:/`, `c-L` → variante con
+  input interactivo en terminal. El plugin Lua `c-r` queda para listar
+  remotos.
+
+### Added
+- **Subcomando CLI `yazi-rclone ls <remote>:<path>`**: lista un path
+  remoto con glifos Unicode (☁/⛁/⌬) y sizes humanizados (KB/MB/GB).
+  Auto-levanta el daemon si hace falta. No requiere plugin.
+
 ## [0.2.1] - 2026-07-21
 
 ### Added
