@@ -201,6 +201,26 @@ async fn ls_cmd(args: &[String]) -> Result<ExitCode> {
     let mut n_dir = 0usize;
     let mut n_file = 0usize;
     let mut preview: Vec<String> = Vec::new();
+    // consultamos el cache: el set de paths cacheados (sin duplicar).
+    use std::collections::HashSet;
+    let cached_paths: HashSet<String> = match client::get(&socket, "/cache").await {
+        Ok((200, body)) => serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("entries").cloned())
+            .and_then(|arr| arr.as_array().cloned())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        e.get("path")
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => HashSet::new(),
+    };
+
     for line in body.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -219,7 +239,16 @@ async fn ls_cmd(args: &[String]) -> Result<ExitCode> {
                 Some(n) if n > 0 => format!(" ({})", human_size(n)),
                 _ => String::new(),
             };
-            preview.push(format!("  • {name}{size_str}"));
+            // Marker de cache: ✓ si cacheado, ☁ si solo remoto.
+            // Formato: "✓ name (size)" o "☁ name (size)".
+            let cache_marker = if cached_paths.contains(&name)
+                || cached_paths.contains(&format!("/{name}"))
+            {
+                "✓"
+            } else {
+                "☁"
+            };
+            preview.push(format!("  {cache_marker} {name}{size_str}"));
         }
     }
 
@@ -475,11 +504,18 @@ fn split_src_dst(args: &[String], mode_upload: bool, arg_name_hint: &str) -> Opt
         return None;
     }
     let combined = args[0].as_str();
-    if mode_upload {
+    let result = if mode_upload {
         split_upload_arg(combined)
     } else {
         split_download_arg(combined)
+    };
+    if result.is_none() {
+        eprintln!(
+            "argumento invalido: {:?}; esperaba {} (download: <remote>:<path>/<local>; upload: <local>/<remote>:<path>)",
+            combined, arg_name_hint
+        );
     }
+    result
 }
 
 async fn transfer_cmd(args: &[String], mode_upload: bool) -> Result<ExitCode> {

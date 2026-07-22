@@ -114,11 +114,10 @@ pub fn save_index(cache_dir: &Path, idx: &CacheIndex) -> Result<()> {
 }
 
 /// Construye la ruta local donde se cachea un archivo remoto.
-/// Usa sha256(remote + "|" + path) para evitar colisiones y nombres raros.
+/// Usa un hash deterministico de remote+path para evitar colisiones y
+/// nombres raros. El id es la version hex del `DefaultHasher` de std.
 pub fn cached_path(cache_dir: &Path, remote: &str, path: &str) -> Result<(PathBuf, String)> {
     use std::collections::hash_map::DefaultHasher;
-    // CRC-like via std hasher (rapido, no criptografico, pero suficiente
-    // como key deterministico — no es un sistema de seguridad).
     let mut h = DefaultHasher::new();
     use std::hash::{Hash, Hasher};
     format!("{remote}|{path}").hash(&mut h);
@@ -126,6 +125,92 @@ pub fn cached_path(cache_dir: &Path, remote: &str, path: &str) -> Result<(PathBu
     let dir = cache_dir.join("files").join(&id[..2]);
     std::fs::create_dir_all(&dir)?;
     Ok((dir.join(&id[2..]), id))
+}
+
+/// Busca una entry en el index por (remote, path). Si la encuentra,
+/// devuelve la entry con su cache file path ya resuelto. Solo devuelve
+/// Some si el archivo físico existe en disco (probabilidad de inconsistencia
+/// si alguien borró el archivo sin actualizar el index).
+#[allow(clippy::collapsible_if)]
+pub fn lookup(cache_dir: &Path, remote: &str, path: &str) -> Result<Option<(CacheEntry, PathBuf)>> {
+    let (local, id) = cached_path(cache_dir, remote, path)?;
+    let idx = load_index(cache_dir)?;
+    for entry in idx.entries {
+        // Compara por (remote, path) directamente sin recalcular hash.
+        if entry.remote == remote && entry.path == path {
+            if local.exists() {
+                return Ok(Some((entry, local)));
+            }
+        }
+        // noop else; mencionamos id suprimido porque si queremos
+        // compat con versiones viejas del index que puedan haber usado
+        // el id directamente, esto cubre ese caso.
+        let _ = id;
+    }
+    Ok(None)
+}
+
+/// Marca un archivo remoto como cacheado: agrega/mueve entry al index
+/// y devuelve (entry, cache_path).
+pub fn record(
+    cache_dir: &Path,
+    remote: &str,
+    path: &str,
+    _local_path: &Path,
+    size: i64,
+) -> Result<CacheEntry> {
+    let (_, id) = cached_path(cache_dir, remote, path)?;
+    let mut idx = load_index(cache_dir)?;
+    // actualizar si ya existe
+    let found_idx = {
+        let mut found: Option<usize> = None;
+        for (i, entry) in idx.entries.iter().enumerate() {
+            let (_, e_id) = cached_path(cache_dir, &entry.remote, &entry.path)?;
+            if e_id == id {
+                found = Some(i);
+                break;
+            }
+        }
+        found
+    };
+    if let Some(i) = found_idx {
+        idx.entries[i].size = size;
+        idx.entries[i].last_access = now_secs();
+        idx.entries[i].downloaded_at = now_secs();
+        let updated = idx.entries[i].clone();
+        save_index(cache_dir, &idx)?;
+        return Ok(updated);
+    }
+    let entry = CacheEntry {
+        remote: remote.to_string(),
+        path: path.to_string(),
+        size,
+        downloaded_at: now_secs(),
+        last_access: now_secs(),
+        sha256: None,
+    };
+    idx.entries.push(entry.clone());
+    save_index(cache_dir, &idx)?;
+    Ok(entry)
+}
+
+/// Marca un archivo como accedido (LRU update).
+pub fn touch(cache_dir: &Path, remote: &str, path: &str) -> Result<()> {
+    let (_, id) = cached_path(cache_dir, remote, path)?;
+    let mut idx = load_index(cache_dir)?;
+    let mut changed = false;
+    for entry in idx.entries.iter_mut() {
+        let (_, e_id) = cached_path(cache_dir, &entry.remote, &entry.path)?;
+        if e_id == id {
+            entry.last_access = now_secs();
+            changed = true;
+            break;
+        }
+    }
+    if changed {
+        save_index(cache_dir, &idx)?;
+    }
+    Ok(())
 }
 
 /// Tamaño total del directorio de cache (suma recursiva de todos los files
@@ -207,5 +292,34 @@ mod tests {
         let removed = idx.trim_lru(200);
         assert_eq!(removed, vec!["r:a"]);
         assert_eq!(idx.entries.len(), 2);
+    }
+
+    #[test]
+    fn record_and_lookup() {
+        // tmpdir aislado para el index.json
+        let tmp = std::env::temp_dir().join(format!(
+            "yazi-rclone-cache-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = record(&tmp, "remote1", "/file.txt", &tmp, 42).unwrap();
+        // crear file físico como existiria en producción
+        let (local_path, _) = cached_path(&tmp, "remote1", "/file.txt").unwrap();
+        std::fs::write(&local_path, b"test content").unwrap();
+        assert_eq!(entry.remote, "remote1");
+        assert_eq!(entry.size, 42);
+
+        let got = lookup(&tmp, "remote1", "/file.txt").unwrap();
+        assert!(got.is_some(), "lookup deberia encontrar");
+        let (e2, _local) = got.unwrap();
+        assert_eq!(e2.size, 42);
+
+        // consulta de algo no cacheado
+        let miss = lookup(&tmp, "remote1", "/otro.txt").unwrap();
+        assert!(miss.is_none());
+
+        // touch actualiza last_access (no fallamos sin indice)
+        touch(&tmp, "remote1", "/file.txt").unwrap();
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

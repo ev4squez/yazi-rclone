@@ -2,6 +2,63 @@
 
 Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 
+## [0.2.4] - 2026-07-21
+
+### Added
+- Daemon: módulo cache cableado al download flow. Cada descarga
+  exitosa se mueve a `~/.cache/yazi-rclone/files/<hash>` y se
+  registra en `index.json` con LRU (last_access). Búsqueda rápida
+  por hash determinístico de `remote|path`.
+- Daemon: endpoint `GET /cache` que devuelve todas las entries del
+  index con size y last_access.
+- Daemon: cache hit en `GET /download/`. Si el archivo ya está
+  cacheado localmente, lo copia a dst y devuelve 200 (sin re-download).
+- Daemon: post-procesado del download — cuando termina OK, mueve
+  el archivo fresco a cache_dir y registra la entry. Si ya estaba,
+  actualiza last_access.
+- CLI: `yazi-rclone ls` ahora consulta `/cache` y marca cada archivo:
+  `✓` (cacheado localmente) o `☁` (solo remoto). Directorios siguen
+  con `↪` como antes.
+- Daemon: 2 tests nuevos (lookup + record) totalizan 18 tests.
+
+### Notes
+- El CLI `ls` ahora refleja el estado `☁/✓` SOLO cuando se invoca
+  desde terminal. Yazi NO ve el cache (esto requiere integrar el
+  estado con `ya.icon_set` que está fuera de alcance de v0.2).
+
+## [0.2.3] - 2026-07-21
+
+### Added
+- Subcomando CLI `yazi-rclone download <remote>:<path>/<local>` lanza
+  un transfer en background via el daemon. Auto-arranca el daemon si
+  no está corriendo.
+- Subcomando CLI `yazi-rclone upload <local>/<remote>:<path>` simétrico.
+- Subcomando CLI `yazi-rclone queue` lista transfers activos via `/queue`.
+- Endpoint daemon `GET /stat/<remote>:<path>`: metadata JSON.
+- Endpoint daemon `GET /download/<remote>:<path>/<local>` con rclone
+  copyto en background + parseo de `--progress` stdout.
+- Endpoint daemon `GET /upload/<local>/<remote>:<path>` idem upload.
+- Endpoint daemon `GET /queue` y `GET /queue/<id>` snapshot de cola.
+- Módulo `cache.rs`: LRU persistente en JSON (`index.json`),
+  `parse_size`, `disk_usage`. 5 tests.
+- Módulo `transfer.rs`: `TransferQueue` con direction/status/summary.
+  3 tests.
+- Módulo `metadata.rs`: `rclone stat --json` + `rclone hash <algo>`.
+  1 test.
+
+### Fixed
+- CLI download: parser con doble `//` para soportar path absoluto
+  del destino (ej. `fakefs:/path//tmp/file.txt`).
+- Plugin c-l keymap vía shell `yazi-rclone ls onedriver:/`.
+
+### Verified
+- 17 tests unitarios (cargo test --workspace, todos pasan).
+- `cargo clippy --workspace --all-targets -- -D warnings` limpio.
+- Tester ad-hoc `/tmp/hermes-verify-yazi-rclone-v023.sh` cubre parser,
+  endpoints, help, daemon vivo, plugin, luac.
+
+
+
 ## [0.2.2] - 2026-07-21
 
 ### Fixed

@@ -109,14 +109,7 @@ Ejemplo:
 ☁ Dropbox
 ```
 
-## Estado de archivos
 
--   ☁ Solo remoto
--   [x] Disponible localmente
--   ⬇ Descargando
--   ⬆ Subiendo
--   🔄 Sincronizando
--   ⚠ Error
 
 ## Descarga bajo demanda
 

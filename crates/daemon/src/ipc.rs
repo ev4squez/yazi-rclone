@@ -15,7 +15,7 @@
 //!
 //! Implementación: HTTP/1.0 line-based, una sola request por conexión.
 
-use crate::{Error, Result, cache, metadata, rclone, transfer};
+use crate::{Error, Result, cache, config, metadata, rclone, transfer};
 use crate::transfer::TransferQueue;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -210,6 +210,7 @@ async fn dispatch(line: &str, state: &State) -> String {
             text_response(200, "ok", &body)
         }
         "/queue" => queue_endpoint(),
+        "/cache" => queue_cache_endpoint(),
         _ => make_response(
             404,
             "not found",
@@ -303,24 +304,88 @@ fn stat_endpoint(remote_path: &str) -> String {
 }
 
 fn download_endpoint(rest: &str) -> String {
-    let last_slash = match rest.rfind('/') {
-        Some(i) => i,
+    // Parseamos "remote>:<path>/<local>" usando la misma regla del CLI:
+    // split por `:/`, luego por `//` o por último `/`.
+    let (src, dst) = match parse_dl_arg(rest) {
+        Some(p) => p,
         None => {
             return make_response(
                 400,
                 "bad request",
-                Some(serde_json::json!({"error": "esperado <remote>:<path>/<dest>"})),
+                Some(serde_json::json!({
+                    "error": "esperado <remote>:<path>/<local> con // separando cuando el destino es path absoluto"
+                })),
             )
         }
     };
-    let src = rest[..last_slash].to_string();
-    let dst = rest[last_slash + 1..].to_string();
     if src.is_empty() || dst.is_empty() {
         return make_response(
             400,
             "bad request",
             Some(serde_json::json!({"error": "src/dst vacios"})),
         );
+    }
+
+    let config = config::load();
+    let cache_dir = config.cache_dir.clone();
+
+    // Separamos `remote` y `path` del src.
+    let (remote, remote_path) = match src.find(":/") {
+        Some(sep) => (src[..sep].to_string(), src[sep + 1..].to_string()),
+        None => (src.clone(), "/".to_string()),
+    };
+
+    // Si ya está en cache, copiamos a dst y devolvemos 200 (no download).
+    match cache::lookup(&cache_dir, &remote, &remote_path) {
+        Ok(Some((entry, cached_file))) => {
+            let _ = cache::touch(&cache_dir, &remote, &remote_path);
+            // Copiamos desde cache a dst. Si el archivo está en la
+            // misma filesystem, sería ideal un hardlink, pero copy es
+            // suficiente y portable.
+            match std::fs::copy(&cached_file, &dst) {
+                Ok(bytes) => {
+                    let queue = queue_ref();
+                    let transfer = transfer::Transfer::new(
+                        transfer::Direction::Download,
+                        src.clone(),
+                        dst.clone(),
+                    );
+                    let id = queue.insert(transfer);
+                    queue.update(&id, |t| {
+                        t.bytes_done = entry.size;
+                        t.bytes_total = entry.size;
+                        t.status = transfer::Status::Done;
+                        t.finished_at = Some(cache::now_secs());
+                    });
+                    return make_response(
+                        200,
+                        "cache hit",
+                        Some(serde_json::json!({
+                            "id": id,
+                            "source": src,
+                            "dest": dst,
+                            "cached": true,
+                            "size": bytes,
+                        })),
+                    );
+                }
+                Err(err) => {
+                    return make_response(
+                        500,
+                        "copy from cache failed",
+                        Some(serde_json::json!({"error": err.to_string()})),
+                    );
+                }
+            }
+        }
+        Ok(None) => {
+            // cache miss → seguimos al path normal de rclone
+        }
+        Err(err) => {
+            // lookup falló (probablemente cache_dir no escribible).
+            // seguimos y el cache no se llena en este caso.
+            tracing::warn!(?err, "cache lookup failed");
+        }
     }
 
     let bin = match rclone::find_rclone() {
@@ -342,6 +407,7 @@ fn download_endpoint(rest: &str) -> String {
     );
     let id = queue.insert(transfer);
 
+    // Lanzamos rclone copyto en background. Si falla el spawn, marcamos error.
     let mut child = rclone::copy_to(&bin, &src, &dst);
     let spawn_res = child
         .stdout(std::process::Stdio::piped())
@@ -353,7 +419,40 @@ fn download_endpoint(rest: &str) -> String {
                 t.status = transfer::Status::Running;
             });
             let id2 = id.clone();
-            tokio::task::spawn_blocking(move || drive_transfer(child, id2, DirectionT::Download));
+            let dst_clone = dst.clone();
+            let cache_dir_clone = cache_dir.clone();
+            let remote_clone = remote.clone();
+            let remote_path_clone = remote_path.clone();
+            tokio::task::spawn_blocking(move || {
+                drive_transfer(child, id2.clone(), DirectionT::Download);
+                // post-procesado del cache: si terminó OK, mover a cache.
+                let q = queue_ref();
+                let ok_state = q.get(&id2).map(|t| t.status == transfer::Status::Done).unwrap_or(false);
+                if ok_state {
+                    if let Ok((cache_path, _id)) = cache::cached_path(&cache_dir_clone, &remote_clone, &remote_path_clone) {
+                        // mover de dst → cache_path (es por-archivo).
+                        if let Err(_e) = std::fs::rename(&dst_clone, &cache_path) {
+                            // si falló (cross-device?), caemos a copy + delete.
+                            if std::fs::copy(&dst_clone, &cache_path).is_ok() {
+                                let _ = std::fs::remove_file(&dst_clone);
+                            }
+                        } else {
+                            // reescribimos dst como symlink al cache si queremos
+                            // (más elegante) o dejamos el dst como copia y creamos el cache.
+                            // Por simplicidad copiamos también a dst (no movemos).
+                            let _ = std::fs::copy(&cache_path, &dst_clone);
+                        }
+                        let size = std::fs::metadata(&cache_path).map(|m| m.len() as i64).unwrap_or(0);
+                        let _ = cache::record(
+                            &cache_dir_clone,
+                            &remote_clone,
+                            &remote_path_clone,
+                            &cache_path,
+                            size,
+                        );
+                    }
+                }
+            });
             make_response(
                 202,
                 "started",
@@ -361,6 +460,7 @@ fn download_endpoint(rest: &str) -> String {
                     "id": id,
                     "source": src,
                     "dest": dst,
+                    "cached": false,
                 })),
             )
         }
@@ -376,6 +476,43 @@ fn download_endpoint(rest: &str) -> String {
             )
         }
     }
+}
+
+/// Parser compartido: split por `:/` (remote name | path), luego separar
+/// path de local por `//` o último `/`.
+fn parse_dl_arg(combined: &str) -> Option<(String, String)> {
+    let sep = combined.find(":/")?;
+    let remote_name = combined[..sep].to_string();
+    let after_colon = &combined[sep + 1..]; // "/<path>/<local>"
+    if !after_colon.starts_with('/') {
+        return None;
+    }
+    let after_slash = &after_colon[1..]; // "<path>/<local>"
+    let (remote_path, local_dest) = if let Some(double) = after_slash.find("//") {
+        let rp = after_slash[..double].to_string();
+        // la primer '/' de la doble pertenece al destino.
+        let ld = format!("/{}", &after_slash[double + 2..]);
+        if rp.is_empty() || ld.is_empty() {
+            return None;
+        }
+        (rp, ld)
+    } else {
+        let last = after_slash.rfind('/');
+        match last {
+            None => return None,
+            Some(0) => ("".to_string(), after_slash.to_string()),
+            Some(i) => (after_slash[..i].to_string(), after_slash[i + 1..].to_string()),
+        }
+    };
+    if remote_name.is_empty() || local_dest.is_empty() {
+        return None;
+    }
+    let src = if remote_path.is_empty() {
+        format!("{remote_name}:")
+    } else {
+        format!("{remote_name}:/{remote_path}")
+    };
+    Some((src, local_dest.to_string()))
 }
 
 fn upload_endpoint(rest: &str) -> String {
@@ -560,6 +697,27 @@ fn queue_one_endpoint(id: &str) -> String {
             404,
             "not found",
             Some(serde_json::json!({"error": "no such transfer", "id": id})),
+        ),
+    }
+}
+
+/// Devuelve el listado de `CacheEntry` que tiene la config actual.
+fn queue_cache_endpoint() -> String {
+    let cfg = config::load();
+    match cache::load_index(&cfg.cache_dir) {
+        Ok(idx) => make_response(
+            200,
+            "ok",
+            Some(serde_json::json!({
+                "count": idx.entries.len(),
+                "total_bytes": idx.total_size(),
+                "entries": idx.entries,
+            })),
+        ),
+        Err(err) => make_response(
+            500,
+            "cache index",
+            Some(serde_json::json!({"error": err.to_string()})),
         ),
     }
 }
