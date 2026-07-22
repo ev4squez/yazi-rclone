@@ -6,7 +6,6 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
-
 /// Información del binario rclone detectado.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RcloneInfo {
@@ -24,6 +23,114 @@ pub struct Remote {
     /// Ruta al `rclone.conf` parseado (si fue posible detectarlo).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<PathBuf>,
+}
+
+/// Una entrada devuelta por `rclone lsjson` (un archivo o directorio).
+///
+/// `lsjson` (https://rclone.org/commands/rclone_lsjson/) emite muchas claves:
+///   Path, Name, Size, MimeType, ModTime (RFC3339), IsDir, ID, URL, ...
+///
+/// El JSON tiene AMBOS `Path` y `Name` (son iguales), por eso no podemos
+/// derivar Serialize/Deserialize directamente: el campo aparece dos veces y
+/// serde aborta.
+///
+/// Implementamos Deserialize manual priorizando `Name` (basename) y
+/// cayendo a `Path` cuando `Name` no esté.
+#[derive(Debug, Clone, Serialize)]
+pub struct Entry {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_dir: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mod_time: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for Entry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Tomamos el JSON crudo y lo parseamos con serde_json::Value para
+        // inspeccionar manualmente las claves que nos importan (Name vs Path).
+        let v: serde_json::Value = serde_json::Value::deserialize(deserializer)?;
+        let obj = v.as_object().ok_or_else(|| {
+            serde::de::Error::custom("expected JSON object for lsjson entry")
+        })?;
+        let pick = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(val) = obj.get(*k) {
+                    if let Some(s) = val.as_str() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            None
+        };
+        let as_i64 = |keys: &[&str]| -> Option<i64> {
+            for k in keys {
+                if let Some(val) = obj.get(*k) {
+                    if let Some(n) = val.as_i64() {
+                        return Some(n);
+                    }
+                }
+            }
+            None
+        };
+        let as_bool = |keys: &[&str]| -> Option<bool> {
+            for k in keys {
+                if let Some(val) = obj.get(*k) {
+                    if let Some(b) = val.as_bool() {
+                        return Some(b);
+                    }
+                }
+            }
+            None
+        };
+        let name = pick(&["Name", "Path"])
+            .ok_or_else(|| serde::de::Error::custom("lsjson entry missing Name/Path"))?;
+        Ok(Entry {
+            name,
+            is_dir: as_bool(&["IsDir"]),
+            size: as_i64(&["Size"]),
+            mime_type: pick(&["MimeType"]),
+            mod_time: pick(&["ModTime"]),
+        })
+    }
+}
+
+/// Lista el contenido de un path remoto via `rclone lsjson`.
+///
+/// Por seguridad NO recursa; pasamos `--max-depth 1` para evitar que un
+/// `onedriver:` con 50k archivos genere MBs de respuesta.
+///
+/// `remote_path` puede ser "mi_drive:/Documents" o "mi_drive:" (raíz).
+/// Devuelve Vec<Entry> posiblemente vacío (no es error si el dir está vacío).
+pub fn list_path(bin: &std::path::Path, remote_path: &str) -> Result<Vec<Entry>> {
+    let out = Command::new(bin)
+        .args(["lsjson", "--max-depth", "1", remote_path])
+        .output()
+        .map_err(|e| Error::RcloneInvoke(format!("lsjson: {e}")))?;
+    if !out.status.success() {
+        return Err(Error::RcloneInvoke(format!(
+            "lsjson exited with {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    // lsjson por default emite cada objeto en una línea (JSON Lines), no
+    // un array JSON único. Lo parseamos con from_reader → Vec<Entry>.
+    let entries: Vec<Entry> = serde_json::from_reader(trimmed.as_bytes())
+        .map_err(|e| Error::RcloneParse(format!("lsjson: {e}")))?;
+    Ok(entries)
 }
 
 /// Busca el binario rclone. Devuelve `Err(RcloneNotFound)` si no está.
@@ -197,5 +304,47 @@ mod tests {
     fn parse_ignores_trailing_colon_token() {
         let (name, _) = parse_remote_line("");
         assert_eq!(name, "");
+    }
+
+    // ---- Entry::deserialize (cover for the duplicate-`Path`-field case) ----
+
+    #[test]
+    fn entry_dup_name_and_path() {
+        // rclone lsjson emite TANTO "Name" COMO "Path" con el mismo basename.
+        // Antes, un #[derive(Deserialize)] directo fallaba con
+        // "duplicate field Path". Ahora el Deserialize custom prioriza Name.
+        let json = r#"{"Name":"mi_archivo.txt","Path":"mi_archivo.txt","Size":1234,"IsDir":false,"MimeType":"text/plain"}"#;
+        let entry: Entry = serde_json::from_str(json).expect("debe deserializar");
+        assert_eq!(entry.name, "mi_archivo.txt");
+        assert_eq!(entry.size, Some(1234));
+        assert_eq!(entry.is_dir, Some(false));
+    }
+
+    #[test]
+    fn entry_only_path() {
+        // Si rclone solo emite Path (sin Name), caemos a Path como fallback.
+        let json = r#"{"Path":"folder/file.txt","Size":42,"IsDir":true}"#;
+        let entry: Entry = serde_json::from_str(json).expect("debe deserializar");
+        assert_eq!(entry.name, "folder/file.txt");
+        assert_eq!(entry.is_dir, Some(true));
+    }
+
+    #[test]
+    fn entry_minimal_path_only() {
+        // Caso minimalista: solo Name+IsDir, sin Size ni MimeType.
+        let json = r#"{"Name":"foo","Path":"foo","IsDir":true}"#;
+        let entry: Entry = serde_json::from_str(json).expect("debe deserializar");
+        assert_eq!(entry.name, "foo");
+        assert_eq!(entry.size, None);
+        assert_eq!(entry.mime_type, None);
+        assert_eq!(entry.mod_time, None);
+    }
+
+    #[test]
+    fn entry_missing_both_name_and_path_fails() {
+        // Sin Name ni Path no podemos identificar la entrada.
+        let json = r#"{"Size":1}"#;
+        let res: std::result::Result<Entry, _> = serde_json::from_str(json);
+        assert!(res.is_err(), "debe fallar sin Name/Path");
     }
 }

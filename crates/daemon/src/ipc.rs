@@ -136,6 +136,14 @@ async fn dispatch(line: &str, state: &State) -> String {
         );
     }
 
+    // Detección de prefijo para `/ls/` y `/ls-lines/`.
+    if let Some(rest) = path.strip_prefix("/ls/") {
+        return ls_endpoint(&percent_decode(rest), true);
+    }
+    if let Some(rest) = path.strip_prefix("/ls-lines/") {
+        return ls_endpoint(&percent_decode(rest), false);
+    }
+
     match path {
         "/health" => make_response(200, "ok", Some(serde_json::json!({"status": "ok"}))),
         "/" => make_response(
@@ -143,7 +151,7 @@ async fn dispatch(line: &str, state: &State) -> String {
             "ok",
             Some(serde_json::json!({
                 "name": "yazi-rclone-daemon",
-                "endpoints": ["/health", "/version", "/remotes"],
+                "endpoints": ["/health", "/version", "/remotes", "/remotes-lines", "/ls/<remote>:/path", "/ls-lines/<remote>:/path"],
             })),
         ),
         "/version" => {
@@ -184,13 +192,7 @@ async fn dispatch(line: &str, state: &State) -> String {
                     })
                     .collect()
             };
-            // Cuerpo plain/text.
-            let len = body.len();
-            format!(
-                "HTTP/1.0 200 ok\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
-                len = len,
-                body = body
-            )
+            text_response(200, "ok", &body)
         }
         _ => make_response(
             404,
@@ -200,6 +202,108 @@ async fn dispatch(line: &str, state: &State) -> String {
             ),
         ),
     }
+}
+
+/// Ejecuta `rclone lsjson --max-depth 1 <remote_path>` y devuelve la respuesta.
+///
+/// Si `json_mode=true`, devuelve JSON. Si no, text/plain line-based:
+///   <is_dir>\t<name>\t<size>\n  (si archivo)
+///   d\t<name>\n              (si directorio)
+fn ls_endpoint(remote_path: &str, json_mode: bool) -> String {
+    if remote_path.is_empty() {
+        return make_response(
+            400,
+            "bad request",
+            Some(serde_json::json!({"error": "missing remote path"})),
+        );
+    }
+    let bin = match crate::rclone::find_rclone() {
+        Ok(p) => p,
+        Err(err) => {
+            return make_response(
+                500,
+                "rclone not found",
+                Some(serde_json::json!({"error": err.to_string()})),
+            );
+        }
+    };
+    let entries = match crate::rclone::list_path(&bin, remote_path) {
+        Ok(v) => v,
+        Err(err) => {
+            return make_response(
+                500,
+                "lsjson",
+                Some(serde_json::json!({
+                    "error": err.to_string(),
+                    "remote_path": remote_path
+                })),
+            );
+        }
+    };
+
+    if json_mode {
+        let body = serde_json::json!({
+            "remote_path": remote_path,
+            "entries": entries,
+        });
+        match serde_json::to_string(&body) {
+            Ok(s) => make_response(200, "ok", serde_json::from_str(&s).ok()),
+            Err(err) => make_response(
+                500,
+                "encode",
+                Some(serde_json::json!({"error": err.to_string()})),
+            ),
+        }
+    } else {
+        // line-based:
+        //   d<TAB>name        para directorios
+        //   -<TAB>name<TAB>size   para archivos (size opcional)
+        let mut body = String::new();
+        for e in &entries {
+            if e.is_dir == Some(true) {
+                body.push_str(&format!("d\t{}\n", e.name));
+            } else {
+                let size = e.size.map(|n| n.to_string()).unwrap_or_default();
+                body.push_str(&format!("-\t{}\t{}\n", e.name, size));
+            }
+        }
+        text_response(200, "ok", &body)
+    }
+}
+
+/// Decodifica %XX en una URL-encoded path.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn text_response(code: u16, reason: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.0 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+        code = code,
+        reason = reason,
+        len = body.len(),
+        body = body,
+    )
 }
 
 fn make_response(code: u16, reason: &str, body: Option<serde_json::Value>) -> String {

@@ -223,6 +223,99 @@ local function show_version()
   notify("info", "yazi-rclone", "rclone: " .. ver, 3)
 end
 
+-- ls <remote>:<path>  => muestra entradas del directorio remoto
+local function format_size(bytes)
+  if not bytes or bytes <= 0 then return "" end
+  if bytes < 1024 then return bytes .. " B" end
+  if bytes < 1024 * 1024 then return string.format("%.1f KB", bytes / 1024) end
+  if bytes < 1024 * 1024 * 1024 then return string.format("%.1f MB", bytes / 1024 / 1024) end
+  return string.format("%.2f GB", bytes / 1024 / 1024 / 1024)
+end
+
+local function show_ls(remote_path)
+  if not remote_path or remote_path == "" then
+    return fail("uso: plugin yazi-rclone ls <remote>:<path>")
+  end
+  if not remote_path:find(":", 1, true) then
+    return fail("path inválido: debe ser de la forma <remote>:<path> (ej. 'mi_drive:/Documents')")
+  end
+  local sock = socket_path()
+  if not ensure_daemon(sock) then return fail("daemon no disponible") end
+
+  -- El endpoint /ls-lines/<remote>:<path> espera la forma nativa rclone.
+  -- Solo URL-encodear % (que aparezca en el path) y espacios.
+  -- NO tocar ':' ni '/' porque ':' separa remote de path y rclone los
+  -- interpreta literales.
+  local encoded = remote_path:gsub("%%", "%%25"):gsub(" ", "%%20")
+  local code, body = http_get(sock, "/ls-lines/" .. encoded)
+  if code ~= 200 then
+    local err = body:match('"error"%s*:%s*"([^"]+)"') or body:sub(1, 80)
+    return fail("/ls devolvio %d: %s", code, err)
+  end
+
+  local lines = {}
+  local n_dir, n_file = 0, 0
+  for ln in body:gmatch("[^\r\n]+") do
+    if ln == "" then goto continue end
+    local kind_char, rest = ln:match("^([%-d])%s*(.*)$")
+    if not kind_char then
+      goto continue
+    end
+    if kind_char == "d" then
+      n_dir = n_dir + 1
+      local name = rest:match("^([^\t]+)") or rest
+      lines[#lines + 1] = string.format("  ↪ %s/", name)
+    else
+      n_file = n_file + 1
+      local name, size = rest:match("^([^\t]+)\t(.*)$")
+      if not name then name = rest end
+      local sz = tonumber(size)
+      local size_str = sz and sz > 0 and (" (" .. format_size(sz) .. ")") or ""
+      lines[#lines + 1] = string.format("  • %s%s", name, size_str)
+    end
+    ::continue::
+  end
+
+  if #lines == 0 then
+    return notify("info", "yazi-rclone", remote_path .. " (directorio vacío)", 3)
+  end
+
+  local header = string.format("%s — %d entradas (%d dirs, %d archivos)",
+    remote_path, n_dir + n_file, n_dir, n_file)
+  local preview = table.concat(lines, "\n")
+  if #preview > 1500 then
+    preview = preview:sub(1, 1500) .. "\n  ... (truncado, hay más)"
+  end
+  notify("info", "yazi-rclone", header .. "\n" .. preview, 10)
+end
+
+-- action: dispara el flujo completo (input + ls).
+-- Se llama desde el keymap `plugin yazi-rclone ls` (con args={"ls"}).
+-- args[2] es el path directo (cuando viene del shell via custom command);
+-- si no, abrimos un prompt para que el usuario lo tipee.
+local function action_ls(args)
+  args = args or {}
+  -- El path puede venir como un solo token (con espacios raros)
+  -- o pegado tipo "fakefs:/Documents/Cosas". Yazi le pasa args[2] tal cual.
+  local path = args[2]
+  if path and path ~= "" then
+    return show_ls(path)
+  end
+  -- Si no hay path, abrimos un input prompt de Yazi.
+  if type(ya) == "table" and type(ya.input) == "function" then
+    local value, event = ya.input {
+      title = "yazi-rclone: remote path",
+      pos = { "top-center", y = 3, w = 50 },
+    }
+    if not value or value == "" then return end
+    if event == 1 then -- esc / cancel
+      return
+    end
+    return show_ls(value)
+  end
+  return fail("pasame el path como argumento: plugin yazi-rclone ls <remote>:<path>")
+end
+
 -- entry point: Yazi invoca esto cuando corre `plugin <nombre>` desde keymap.
 -- La firma real en Yazi 26.x es `entry(_, job)` con `job.args` como argv posicional.
 local function entry(_, job)
@@ -231,8 +324,11 @@ local function entry(_, job)
   local sub = args[1]
   if sub == "version" or sub == "--version" or sub == "-v" then
     return show_version()
-  elseif sub == "remotes" or sub == "ls" or sub == "list" then
+  elseif sub == "list-remotes" or sub == "remotes" then
     return show_remotes()
+  elseif sub == "ls" or sub == "list" then
+    -- Sin más args: prompt para path. Con path: directo.
+    return action_ls(args)
   end
   -- Sin sub: lista de remotos (comportamiento por defecto)
   return show_remotes()

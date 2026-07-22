@@ -2,6 +2,34 @@
 
 Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-07-21
+
+### Added
+- Daemon: `rclone::list_path()` (wrapping `rclone lsjson --max-depth 1`).
+- Daemon: `Entry` struct con Deserialize custom que prioriza `Name`
+  sobre `Path` y maneja el caso de "duplicate field Path" que rompía
+  serde automáticamente (rclone lsjson emite ambos).
+- Daemon: 2 endpoints nuevos:
+    - `GET /ls/:remote:/<path>`    → JSON detallado (is_dir, size, mime, mod_time)
+    - `GET /ls-lines/:remote:/<path>` → text/plain line-based para el plugin
+        - `d<TAB>name`        (directorio)
+        - `-<TAB>name<TAB>size` (archivo, size opcional)
+- Daemon: `percent_decode()` para path encoding.
+- Plugin Lua: comando `ls <remote>:<path>` con `ya.input()` prompt para
+  pedir el path. Si el path viene como arg directo, se usa sin prompt.
+- Plugin Lua: formateo de tamaño (B / KB / MB / GB) en notificaciones.
+- User config: nuevo keymap `c-l` para invocar `ls`.
+
+### Fixed
+- Plugin Lua: `format_size` ya no es nil y maneja bytes=0 sin error.
+
+### Verified
+- 8 unit tests (`cargo test --workspace`): 4 originales + 4 nuevos
+  para Entry deserialization (incluyendo el caso "duplicate field Path").
+- `cargo clippy --workspace --all-targets -- -D warnings` limpio.
+- Functional test contra `fakefs` (alias local): root lista 39 entries
+  (14 dirs, 25 archivos); subdirs listan cientos de archivos con sizes.
+
 ## [0.1.3] - 2026-07-21
 
 ### Added
@@ -61,6 +89,6 @@ Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 - Documentación: `README`, `LICENSE`, `CHANGELOG`, `CODE_OF_CONDUCT`, `docs/`.
 
 ### Roadmap inmediato (v0.2)
-- Navegación remota real (listar directorios remotos).
+- Navegación remota real (listar directorios remotos).  ← **ENTREGADO**
 - Reemplazar spawn sh por client nativo en el plugin Lua.
 - Soporte para barra de progreso.
