@@ -208,6 +208,45 @@ pub fn detect() -> Result<RcloneInfo> {
     })
 }
 
+/// `rclone copyto <src> <dst>` y `rclone moveto <src> <dst>` — upload y
+/// download. Devuelven un `Command` que se puede `.spawn()` y luego
+/// `.wait()` para esperar la terminación.
+///
+/// Spawnear es no-bloqueante: el daemon puede registrar el transfer como
+/// 'Running' y actualizar status al terminal.
+pub fn copy_to(bin: &std::path::Path, src: &str, dst: &str) -> std::process::Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(["copyto", "--progress", "--no-traverse", src, dst]);
+    cmd
+}
+
+/// igual que copy_to pero para upload.
+pub fn copyup_to(bin: &std::path::Path, src: &str, dst: &str) -> std::process::Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(["copyto", "--progress", src, dst]);
+    cmd
+}
+
+/// `rclone bisync` (v0.7 vision) — wrapper simple.
+pub fn bisync(bin: &std::path::Path, path1: &str, path2: &str) -> std::process::Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(["bisync", "sync", path1, path2]);
+    cmd
+}
+
+/// `rclone rc` API check: arranca `rclone rcd --rc-no-auth` en otra conexion
+/// y devuelve si responde. Solo arranca para validar, no persiste.
+pub fn check_rc_api(bin: &std::path::Path) -> bool {
+    let out = Command::new(bin)
+        .args(["rc", "version", "--rc-no-auth"])
+        .env("RCLONE_RC_URL", "http://127.0.0.1:5572")
+        .output();
+    match out {
+        Ok(o) => o.status.success(),
+        Err(_) => false,
+    }
+}
+
 fn parse_remote_line(line: &str) -> (String, Option<String>) {
     // rclone listremotes --long tiene DOS formatos según versión:
     //

@@ -21,4 +21,10 @@ pub enum Error {
 
     #[error("formato de socket inválido: {0}")]
     InvalidSocketFormat(String),
+
+    #[error("error de serialización JSON: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("error de configuración TOML: {0}")]
+    Toml(#[from] toml::de::Error),
 }

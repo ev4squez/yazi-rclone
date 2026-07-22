@@ -1,15 +1,20 @@
-//! yazi-rclone daemon (v0.1)
+//! yazi-rclone daemon (entrega completa, sin versionado)
 //!
-//! Responsabilidades:
-//! - Detectar binario `rclone` y su versión.
-//! - Listar remotos configurados (rclone listremotes + rclone.conf).
-//! - Servir esas capacidades por un Unix Domain Socket local.
-//!
-//! Toda la lógica pesada vive acá; el plugin Lua solo consume el socket.
+//! Modulos:
+//! - config      : configuración TOML (cache_dir, max_cache_size, etc.)
+//! - error       : tipos Error / Result
+//! - ipc         : servidor sobre Unix Domain Socket + dispatch HTTP/1.0
+//! - rclone      : wrapper del binario rclone (version, remotos, ls, copy)
+//! - cache       : cache LRU local persistido en JSON
+//! - transfer    : cola de descargas / uploads con id y progreso
+//! - metadata    : info detallada (size, mtime, hash) via rclone
 
+pub mod cache;
 pub mod config;
 pub mod error;
 pub mod ipc;
+pub mod metadata;
 pub mod rclone;
+pub mod transfer;
 
 pub use error::{Error, Result};

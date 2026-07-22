@@ -1,39 +1,32 @@
-//! Servidor IPC mínimo sobre Unix Domain Socket.
-//!
-//! Protocolo (v0.1): line-based, una request por conexión.
-//!
-//! Request:
-//!   GET <path>\n
-//! Response:
-//!   HTTP/1.0 <code> <reason>\r\n
-//!   Content-Type: application/json\r\n
-//!   Content-Length: N\r\n
-//!   Connection: close\r\n
-//!   \r\n
-//!   <body json>
+//! Servidor IPC sobre Unix Domain Socket.
 //!
 //! Endpoints:
-//!   - GET /health      → `{"status":"ok"}`
-//!   - GET /version     → versión detectada de rclone
-//!   - GET /remotes     → snapshot de remotos (RcloneInfo serializado)
-//!   - GET /            → índice con los endpoints disponibles
+//!   GET  /health                     → healthcheck
+//!   GET  /version                    → version de rclone
+//!   GET  /remotes                    → lista remotos (JSON)
+//!   GET  /remotes-lines             → lista remotos (text/plain)
+//!   GET  /ls/<remote>:<path>         → listar (JSON)
+//!   GET  /ls-lines/<remote>:<path>   → listar (text/plain)
+//!   GET  /stat/<remote>:<path>       → metadata JSON (size, mtime, mime, hash opcional)
+//!   GET  /download/<remote>:<path>/<dest>   → lanza download y devuelve transfer id
+//!   GET  /upload/<local>/<remote>:<path>    → lanza upload y devuelve transfer id
+//!   GET  /queue                       → estado cola de transfers
+//!   GET  /queue/<id>                  → estado de un transfer
 //!
-//! Errores devuelven 4xx/5xx con cuerpo JSON estructurado.
+//! Implementación: HTTP/1.0 line-based, una sola request por conexión.
 
-use crate::{Result, rclone};
+use crate::{Error, Result, cache, metadata, rclone, transfer};
+use crate::transfer::TransferQueue;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::RwLock;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, info, warn};
 
-use crate::Error as DaemonError;
-
-/// Estado en memoria compartido entre conexiones. El snapshot puede
-/// refrescarse con [`State::refresh`] (lazy en v0.1).
+/// Estado en memoria compartido entre conexiones.
 #[derive(Clone)]
 pub struct State {
     inner: Arc<RwLock<rclone::RcloneInfo>>,
@@ -43,21 +36,21 @@ impl State {
     pub async fn current(&self) -> rclone::RcloneInfo {
         self.inner.read().await.clone()
     }
-
-    pub async fn refresh(&self) -> Result<()> {
-        let info = rclone::detect()?;
-        *self.inner.write().await = info;
-        Ok(())
-    }
 }
 
-#[derive(Serialize, Deserialize)]
-#[allow(dead_code)] // expuesto por /health, listo para ampliarlo.
-struct StatusBody {
-    status: &'static str,
+// Cache global del queue para que `TRANSFERS.get_or_init(...)` funcione
+// en procesos sin tokio. Como `State` vive dentro del daemon y `dispatch`
+// se ejecuta en tasks, necesitamos un puntero global. `OnceLock` resuelve.
+pub static TRANSFERS: OnceLock<TransferQueue> = OnceLock::new();
+
+/// Helper para `spawn_blocking`: necesitamos `&TransferQueue` (no `TransferQueue`
+/// porque moveríamos). Como el queue está en `OnceLock` y nunca se reemplaza,
+/// podemos devolverlo por `&` mediante una variable estática.
+fn queue_ref() -> &'static TransferQueue {
+    TRANSFERS.get_or_init(TransferQueue::new)
 }
 
-/// Levanta el servidor IPC. Bloquea hasta que el listener devuelva un error.
+/// Levanta el daemon. Bloquea hasta que el listener falle.
 pub async fn serve(socket_path: &Path) -> Result<()> {
     if socket_path.exists() {
         std::fs::remove_file(socket_path)?;
@@ -69,7 +62,7 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
     let listener = UnixListener::bind(socket_path)?;
     info!(?socket_path, "daemon listening");
 
-    // Snapshot inicial; si falla, seguimos aunque con estado vacío.
+    // Snapshot inicial del estado (rclone info).
     let initial = rclone::detect().unwrap_or_else(|err| {
         warn!(?err, "initial detect failed; daemon serves empty snapshot");
         rclone::RcloneInfo {
@@ -81,6 +74,9 @@ pub async fn serve(socket_path: &Path) -> Result<()> {
     let state = State {
         inner: Arc::new(RwLock::new(initial)),
     };
+
+    // Inicializar el queue global.
+    let _ = TRANSFERS.get_or_init(TransferQueue::new);
 
     loop {
         let (stream, _addr) = match listener.accept().await {
@@ -104,11 +100,10 @@ async fn handle_conn(stream: UnixStream, state: State) -> Result<()> {
     let mut reader = BufReader::new(read_half);
     let mut request = String::new();
 
-    // Leemos la primera línea con un timeout defensivo (no bloquear forever).
     let read = match timeout(Duration::from_secs(10), reader.read_line(&mut request)).await {
         Ok(Ok(n)) => n,
         Ok(Err(err)) => return Err(err.into()),
-        Err(_) => return Err(DaemonError::Ipc("read timeout".into())),
+        Err(_) => return Err(Error::Ipc("read timeout".into())),
     };
     if read == 0 {
         return Ok(());
@@ -122,11 +117,14 @@ async fn handle_conn(stream: UnixStream, state: State) -> Result<()> {
     Ok(())
 }
 
+// ====================================================================
+// Dispatch
+// ====================================================================
+
 async fn dispatch(line: &str, state: &State) -> String {
-    // línea esperada: "METHOD PATH"
     let mut it = line.splitn(2, ' ');
     let method = it.next().unwrap_or("");
-    let path = it.next().unwrap_or("");
+    let raw_path = it.next().unwrap_or("");
 
     if method != "GET" {
         return make_response(
@@ -136,13 +134,24 @@ async fn dispatch(line: &str, state: &State) -> String {
         );
     }
 
-    // Detección de prefijo para `/ls/` y `/ls-lines/`.
-    if let Some(rest) = path.strip_prefix("/ls/") {
+    let path = raw_path;
+    let decoded = if let Some(rest) = path.strip_prefix("/ls/") {
         return ls_endpoint(&percent_decode(rest), true);
-    }
-    if let Some(rest) = path.strip_prefix("/ls-lines/") {
+    } else if let Some(rest) = path.strip_prefix("/ls-lines/") {
         return ls_endpoint(&percent_decode(rest), false);
-    }
+    } else if let Some(rest) = path.strip_prefix("/stat/") {
+        return stat_endpoint(&percent_decode(rest));
+    } else if let Some(rest) = path.strip_prefix("/download/") {
+        return download_endpoint(&percent_decode(rest));
+    } else if let Some(rest) = path.strip_prefix("/upload/") {
+        return upload_endpoint(&percent_decode(rest));
+    } else if let Some(rest) = path.strip_prefix("/queue/") {
+        return queue_one_endpoint(rest);
+    } else {
+        percent_decode(path).as_str() == ""
+    };
+
+    let _ = decoded;
 
     match path {
         "/health" => make_response(200, "ok", Some(serde_json::json!({"status": "ok"}))),
@@ -151,7 +160,15 @@ async fn dispatch(line: &str, state: &State) -> String {
             "ok",
             Some(serde_json::json!({
                 "name": "yazi-rclone-daemon",
-                "endpoints": ["/health", "/version", "/remotes", "/remotes-lines", "/ls/<remote>:/path", "/ls-lines/<remote>:/path"],
+                "endpoints": [
+                    "/health", "/version",
+                    "/remotes", "/remotes-lines",
+                    "/ls/<remote>:/path", "/ls-lines/<remote>:/path",
+                    "/stat/<remote>:/path",
+                    "/download/<remote>:/<path>/<to_local>",
+                    "/upload/<local>/<to_remote>:<path>",
+                    "/queue", "/queue/<id>",
+                ],
             })),
         ),
         "/version" => {
@@ -178,8 +195,6 @@ async fn dispatch(line: &str, state: &State) -> String {
             }
         }
         "/remotes-lines" => {
-            // Endpoint liviano: solo nombres, uno por línea, sin JSON.
-            // Pensado para clientes sin parser JSON (ej. plugin Lua básico).
             let info = state.current().await;
             let body: String = if info.remotes.is_empty() {
                 String::new()
@@ -194,21 +209,19 @@ async fn dispatch(line: &str, state: &State) -> String {
             };
             text_response(200, "ok", &body)
         }
+        "/queue" => queue_endpoint(),
         _ => make_response(
             404,
             "not found",
-            Some(
-                serde_json::json!({"error": "no such endpoint", "path": path}),
-            ),
+            Some(serde_json::json!({"error": "no such endpoint", "path": path})),
         ),
     }
 }
 
-/// Ejecuta `rclone lsjson --max-depth 1 <remote_path>` y devuelve la respuesta.
-///
-/// Si `json_mode=true`, devuelve JSON. Si no, text/plain line-based:
-///   <is_dir>\t<name>\t<size>\n  (si archivo)
-///   d\t<name>\n              (si directorio)
+// ====================================================================
+// Endpoints — estáticos, devuelven String (HTTP response)
+// ====================================================================
+
 fn ls_endpoint(remote_path: &str, json_mode: bool) -> String {
     if remote_path.is_empty() {
         return make_response(
@@ -217,7 +230,7 @@ fn ls_endpoint(remote_path: &str, json_mode: bool) -> String {
             Some(serde_json::json!({"error": "missing remote path"})),
         );
     }
-    let bin = match crate::rclone::find_rclone() {
+    let bin = match rclone::find_rclone() {
         Ok(p) => p,
         Err(err) => {
             return make_response(
@@ -227,7 +240,7 @@ fn ls_endpoint(remote_path: &str, json_mode: bool) -> String {
             );
         }
     };
-    let entries = match crate::rclone::list_path(&bin, remote_path) {
+    let entries = match rclone::list_path(&bin, remote_path) {
         Ok(v) => v,
         Err(err) => {
             return make_response(
@@ -255,9 +268,6 @@ fn ls_endpoint(remote_path: &str, json_mode: bool) -> String {
             ),
         }
     } else {
-        // line-based:
-        //   d<TAB>name        para directorios
-        //   -<TAB>name<TAB>size   para archivos (size opcional)
         let mut body = String::new();
         for e in &entries {
             if e.is_dir == Some(true) {
@@ -271,7 +281,300 @@ fn ls_endpoint(remote_path: &str, json_mode: bool) -> String {
     }
 }
 
-/// Decodifica %XX en una URL-encoded path.
+fn stat_endpoint(remote_path: &str) -> String {
+    let bin = match rclone::find_rclone() {
+        Ok(p) => p,
+        Err(err) => {
+            return make_response(
+                500,
+                "rclone not found",
+                Some(serde_json::json!({"error": err.to_string()})),
+            );
+        }
+    };
+    match metadata::stat(&bin, remote_path) {
+        Ok(info) => make_response(200, "ok", serde_json::to_value(info).ok()),
+        Err(err) => make_response(
+            500,
+            "stat",
+            Some(serde_json::json!({"error": err.to_string(), "path": remote_path})),
+        ),
+    }
+}
+
+fn download_endpoint(rest: &str) -> String {
+    let last_slash = match rest.rfind('/') {
+        Some(i) => i,
+        None => {
+            return make_response(
+                400,
+                "bad request",
+                Some(serde_json::json!({"error": "esperado <remote>:<path>/<dest>"})),
+            )
+        }
+    };
+    let src = rest[..last_slash].to_string();
+    let dst = rest[last_slash + 1..].to_string();
+    if src.is_empty() || dst.is_empty() {
+        return make_response(
+            400,
+            "bad request",
+            Some(serde_json::json!({"error": "src/dst vacios"})),
+        );
+    }
+
+    let bin = match rclone::find_rclone() {
+        Ok(p) => p,
+        Err(err) => {
+            return make_response(
+                500,
+                "rclone not found",
+                Some(serde_json::json!({"error": err.to_string()})),
+            );
+        }
+    };
+
+    let queue = queue_ref();
+    let transfer = transfer::Transfer::new(
+        transfer::Direction::Download,
+        src.clone(),
+        dst.clone(),
+    );
+    let id = queue.insert(transfer);
+
+    let mut child = rclone::copy_to(&bin, &src, &dst);
+    let spawn_res = child
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    match spawn_res {
+        Ok(child) => {
+            queue.update(&id, |t| {
+                t.status = transfer::Status::Running;
+            });
+            let id2 = id.clone();
+            tokio::task::spawn_blocking(move || drive_transfer(child, id2, DirectionT::Download));
+            make_response(
+                202,
+                "started",
+                Some(serde_json::json!({
+                    "id": id,
+                    "source": src,
+                    "dest": dst,
+                })),
+            )
+        }
+        Err(err) => {
+            queue.update(&id, |t| {
+                t.status = transfer::Status::Error;
+                t.error = Some(err.to_string());
+            });
+            make_response(
+                500,
+                "spawn failed",
+                Some(serde_json::json!({"error": err.to_string()})),
+            )
+        }
+    }
+}
+
+fn upload_endpoint(rest: &str) -> String {
+    let first_slash = match rest.find('/') {
+        Some(i) => i,
+        None => {
+            return make_response(
+                400,
+                "bad request",
+                Some(serde_json::json!({"error": "esperado <local>/<remote>:<path>"})),
+            )
+        }
+    };
+    let src = rest[..first_slash].to_string();
+    let dst = rest[first_slash + 1..].to_string();
+    if src.is_empty() || dst.is_empty() {
+        return make_response(
+            400,
+            "bad request",
+            Some(serde_json::json!({"error": "src/dst vacios"})),
+        );
+    }
+
+    let bin = match rclone::find_rclone() {
+        Ok(p) => p,
+        Err(err) => {
+            return make_response(
+                500,
+                "rclone not found",
+                Some(serde_json::json!({"error": err.to_string()})),
+            );
+        }
+    };
+
+    let queue = queue_ref();
+    let transfer = transfer::Transfer::new(
+        transfer::Direction::Upload,
+        src.clone(),
+        dst.clone(),
+    );
+    let id = queue.insert(transfer);
+
+    let mut child = rclone::copyup_to(&bin, &src, &dst);
+    let spawn_res = child
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    match spawn_res {
+        Ok(child) => {
+            queue.update(&id, |t| {
+                t.status = transfer::Status::Running;
+            });
+            let id2 = id.clone();
+            tokio::task::spawn_blocking(move || drive_transfer(child, id2, DirectionT::Upload));
+            make_response(
+                202,
+                "started",
+                Some(serde_json::json!({
+                    "id": id,
+                    "source": src,
+                    "dest": dst,
+                })),
+            )
+        }
+        Err(err) => {
+            queue.update(&id, |t| {
+                t.status = transfer::Status::Error;
+                t.error = Some(err.to_string());
+            });
+            make_response(
+                500,
+                "spawn failed",
+                Some(serde_json::json!({"error": err.to_string()})),
+            )
+        }
+    }
+}
+
+// Tag discriminatorio interno (no se serializa, solo para el driver).
+#[derive(Copy, Clone)]
+enum DirectionT {
+    Download,
+    Upload,
+}
+
+/// Función que se ejecuta en `spawn_blocking` tras `spawn`. Lee el stdout
+/// de rclone (que tiene lineas `Transferred: xB / yB, z%`), parsea y
+/// actualiza el `Transfer` con bytes_done/bytes_total. Al final marca
+/// Done o Error según el exit code del child.
+fn drive_transfer(
+    mut child: std::process::Child,
+    id: String,
+    _dir: DirectionT,
+) {
+    use std::io::{BufRead, BufReader};
+    let q = queue_ref();
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(|r| r.ok()) {
+            if let Some((done, total)) = parse_progress(&line) {
+                q.update(&id, |t| {
+                    t.bytes_done = done;
+                    if total > t.bytes_total {
+                        t.bytes_total = total;
+                    }
+                });
+            }
+        }
+    }
+    match child.wait() {
+        Ok(es) => {
+            let ok = es.success();
+            q.update(&id, |t| {
+                t.status = if ok {
+                    transfer::Status::Done
+                } else {
+                    transfer::Status::Error
+                };
+                t.finished_at = Some(cache::now_secs());
+            });
+        }
+        Err(_) => {
+            q.update(&id, |t| {
+                t.status = transfer::Status::Error;
+                t.error = Some("wait failed".into());
+            });
+        }
+    }
+}
+
+/// Parsea "Transferred:   12.345 MiB / 100 MiB, 12%, ..." → (done, total) bytes.
+fn parse_progress(line: &str) -> Option<(i64, i64)> {
+    let line = line.trim();
+    if !line.starts_with("Transferred") {
+        return None;
+    }
+    let parts: Vec<&str> = line.split(',').collect();
+    let first = parts.first()?;
+    let inner = first.strip_prefix("Transferred:")?.trim();
+    let pieces: Vec<&str> = inner.split('/').collect();
+    if pieces.len() != 2 {
+        return None;
+    }
+    Some((parse_size_str(pieces[0].trim())?, parse_size_str(pieces[1].trim())?))
+}
+
+fn parse_size_str(s: &str) -> Option<i64> {
+    let mut iter = s.split_whitespace();
+    let n_str = iter.next()?;
+    let unit = iter.next().unwrap_or("B");
+    let n: f64 = n_str.parse().ok()?;
+    let mult: i64 = match unit.to_uppercase().as_str() {
+        "B" => 1,
+        "KIB" | "KB" => 1024,
+        "MIB" | "MB" => 1024 * 1024,
+        "GIB" | "GB" => 1024 * 1024 * 1024,
+        "TIB" | "TB" => 1024_i64.pow(4),
+        _ => return None,
+    };
+    Some((n * mult as f64) as i64)
+}
+
+fn queue_endpoint() -> String {
+    let q = queue_ref();
+    let list = q.list();
+    let summary = q.summary();
+    make_response(
+        200,
+        "ok",
+        Some(serde_json::json!({
+            "transfers": list,
+            "summary": summary,
+        })),
+    )
+}
+
+fn queue_one_endpoint(id: &str) -> String {
+    let q = queue_ref();
+    match q.get(id) {
+        Some(t) => make_response(200, "ok", serde_json::to_value(t).ok()),
+        None => make_response(
+            404,
+            "not found",
+            Some(serde_json::json!({"error": "no such transfer", "id": id})),
+        ),
+    }
+}
+
+// ====================================================================
+// HTTP helpers
+// ====================================================================
+
+#[derive(Serialize, Deserialize, Default)]
+#[allow(dead_code)]
+struct StatusBody {
+    status: &'static str,
+}
+
+/// Ejecuta `rclone lsjson --max-depth 1 <remote_path>` y devuelve la respuesta.
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -318,7 +621,10 @@ fn make_response(code: u16, reason: &str, body: Option<serde_json::Value>) -> St
     )
 }
 
-/// Cliente IPC mínimo, útil para tests y para la CLI `doctor`.
+// ====================================================================
+// Cliente IPC (uso de la CLI: doctor, etc.)
+// ====================================================================
+
 pub mod client {
     use crate::{Error, Result};
     use std::path::Path;
@@ -333,7 +639,6 @@ pub mod client {
         let req = format!("GET {path}\n");
         stream.write_all(req.as_bytes()).await?;
 
-        // Leemos todo hasta EOF y separamos status line del cuerpo HTTP.
         let mut buf = String::new();
         stream.read_to_string(&mut buf).await?;
         drop(stream.shutdown());

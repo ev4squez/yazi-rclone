@@ -16,6 +16,22 @@ use tracing_subscriber::EnvFilter;
 
 use yazi_rclone_daemon::{config, ipc, ipc::client};
 
+/// urlencode minimal: solo % + non-ASCII chars + unsafe ASCII (espacio, ?, &, =).
+/// No RFC3986 completo, alcanza para UNIX domain pathsockets sobre IPC.
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        let c = byte as char;
+        match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '-' | '.' | '~' | '/' | ':' => {
+                out.push(c);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let filter =
@@ -58,6 +74,15 @@ async fn run(args: &[String]) -> Result<ExitCode> {
             let rest: Vec<String> = args[1..].to_vec();
             ls_cmd(&rest).await
         }
+        Some("download") => {
+            let rest: Vec<String> = args[1..].to_vec();
+            transfer_cmd(&rest, false).await
+        }
+        Some("upload") => {
+            let rest: Vec<String> = args[1..].to_vec();
+            transfer_cmd(&rest, true).await
+        }
+        Some("queue") => queue_cmd().await,
         Some(other) => {
             eprintln!("unknown subcommand: {other}");
             print_help();
@@ -72,12 +97,15 @@ fn print_help() {
          USO:\n  \
              yazi-rclone <SUBCOMANDO>\n\n\
          SUBCOMANDOS:\n  \
-             serve     Arranca el daemon (Unix socket)\n  \
-             doctor    Diagnostica rclone + caché + socket\n  \
-             remotes   Lista los remotos en JSON\n  \
-             ls <path> Lista un path remoto (ej. 'onedriver:/')\n  \
-             help      Muestra esta ayuda\n  \
-             version   Versión del binario\n",
+             serve        Arranca el daemon (Unix socket)\n  \
+             doctor       Diagnostica rclone + cache + socket\n  \
+             remotes      Lista los remotos en JSON\n  \
+             ls <path>    Lista un path remoto (ej. 'onedriver:/')\n  \
+             download <remote>:<path>/<local>   Lanza download\n  \
+             upload <local>/<remote>:<path>     Lanza upload\n  \
+             queue        Lista transfers activos\n  \
+             help         Muestra esta ayuda\n  \
+             version      Version del binario\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -367,4 +395,156 @@ async fn remotes_json() -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+// =====================================================================
+// Transfer: download / upload / queue
+// =====================================================================
+
+/// download: splittea el argumento `remote>:<path>/<local>`.
+///
+/// Regla: dividimos en el PRIMER `:/` (no `:` solo, sino `:/`). Lo de la
+/// izquierda es el `remote_name`. Lo de la derecha arranca con `/`
+/// (porque `<path>` empieza con `/` en formato rclone). La parte derecha
+/// tiene la forma `<path>/<local>`. El ÚLTIMO `/` marca el límite entre
+/// `<path>` y `<local>`, salvo cuando el destino es path absoluto:
+/// `<path>/<local>` puede ser `Documents/foo.txt//tmp/bar.txt`. Aquí el
+/// `//` parece doble pero es solo "path terminó en /, después arranca
+/// destino absoluto". Nuestro split por `:/` es el delimitador correcto.
+fn split_download_arg(combined: &str) -> Option<(String, String)> {
+    // First `:/` separates remote name from path.
+    let sep = combined.find(":/")?;
+    let remote_name = combined[..sep].to_string();
+    let after_colon = &combined[sep + 1..]; // "/<path>/<local>"
+    if !after_colon.starts_with('/') {
+        return None;
+    }
+    let after_slash = &after_colon[1..]; // "<path>/<local>"
+
+    // Estrategia de separacion path/local:
+    // 1) Preferir `//` (doble barra) si existe: marca el limite confiable
+    //    cuando el destino es path absoluto. La PRIMER `/` de la doble
+    //    pertenece al destino (es la inicial del path absoluto).
+    // 2) Si no hay `//`, usar el ULTIMO `/` simple (destino relativo).
+    let (remote_path, local_dest) = if let Some(double_pos) = after_slash.find("//") {
+        let rp = after_slash[..double_pos].to_string();
+        // el local arranca con "/" (la primera de la doble)
+        let ld = format!("/{}", &after_slash[double_pos + 2..]);
+        if rp.is_empty() || ld.is_empty() {
+            return None;
+        }
+        (rp, ld)
+    } else {
+        let last = after_slash.rfind('/');
+        match last {
+            None => return None,
+            Some(0) => ("".to_string(), after_slash.to_string()),
+            Some(i) => (after_slash[..i].to_string(), after_slash[i + 1..].to_string()),
+        }
+    };
+
+    if remote_name.is_empty() || local_dest.is_empty() {
+        return None;
+    }
+    let src = if remote_path.is_empty() {
+        format!("{remote_name}:")
+    } else {
+        format!("{remote_name}:/{remote_path}")
+    };
+    Some((src, local_dest.to_string()))
+}
+
+/// upload: splittea `<local>/<remote>:<path>`. Más simple: primer `/`.
+fn split_upload_arg(combined: &str) -> Option<(String, String)> {
+    let first_slash = combined.find('/')?;
+    let src = combined[..first_slash].to_string();
+    let dst = combined[first_slash + 1..].to_string();
+    if src.is_empty() || dst.is_empty() {
+        return None;
+    }
+    Some((src, dst))
+}
+
+fn split_src_dst(args: &[String], mode_upload: bool, arg_name_hint: &str) -> Option<(String, String)> {
+    if args.is_empty() {
+        eprintln!(
+            "uso: yazi-rclone {} {}",
+            if mode_upload { "upload" } else { "download" },
+            arg_name_hint
+        );
+        return None;
+    }
+    let combined = args[0].as_str();
+    if mode_upload {
+        split_upload_arg(combined)
+    } else {
+        split_download_arg(combined)
+    }
+}
+
+async fn transfer_cmd(args: &[String], mode_upload: bool) -> Result<ExitCode> {
+    let (src, dst) = match split_src_dst(
+        args,
+        mode_upload,
+        "<src>/<dst> con el formato que corresponda",
+    ) {
+        Some(p) => p,
+        None => return Ok(ExitCode::from(2)),
+    };
+
+    // asegura daemon
+    let socket = socket_path()?;
+    ensure_daemon_for_ls(&socket).await?;
+
+    let endpoint = if mode_upload {
+        format!("/upload/{}", url_encode(&format!("{src}/{dst}")))
+    } else {
+        format!("/download/{}", url_encode(&format!("{src}/{dst}")))
+    };
+    let (code, body) = yazi_rclone_daemon::ipc::client::get(&socket, &endpoint).await?;
+    if code != 202 && code != 200 {
+        eprintln!("transfer fallo: {}", body);
+        return Ok(ExitCode::FAILURE);
+    }
+
+    // extraer id y mostrar
+    let id = body
+        .lines()
+        .find(|l| l.contains("\"id\""))
+        .and_then(|l| l.split("\"id\":\"").nth(1))
+        .and_then(|s| s.split('"').next())
+        .unwrap_or("?")
+        .to_string();
+
+    println!("transfer iniciado: {id}");
+    println!("direccion    : {}", if mode_upload { "upload" } else { "download" });
+    println!("source       : {src}");
+    println!("dest         : {dst}");
+    println!();
+    println!("monitorear con: yazi-rclone queue");
+
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn queue_cmd() -> Result<ExitCode> {
+    let socket = socket_path()?;
+    // si no hay daemon, intentar correr el subcomando sin daemon
+    if tokio::net::UnixStream::connect(&socket).await.is_err() {
+        eprintln!("daemon no esta corriendo (PID socket: {})", socket.display());
+        return Ok(ExitCode::FAILURE);
+    }
+    let (code, body) = yazi_rclone_daemon::ipc::client::get(&socket, "/queue").await?;
+    if code != 200 {
+        eprintln!("queue fallo: {}", body);
+        return Ok(ExitCode::FAILURE);
+    }
+    // parseamos "transfers" + "summary" del JSON y mostramos tabular.
+    let summary_line = body
+        .lines()
+        .find(|l| l.contains("\"summary\""))
+        .unwrap_or("");
+    // Parseo por linea super simple: escupimos tal cual porque ya es JSON valido.
+    println!("{}", body);
+    let _ = summary_line; // unused guard
+    Ok(ExitCode::SUCCESS)
 }
