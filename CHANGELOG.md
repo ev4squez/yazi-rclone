@@ -2,6 +2,18 @@
 
 Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-07-21
+
+### Fixed
+- Plugin Lua: reemplazado `exec 3<>>$SOCK` (no portable) por `socat` con
+  fallback a `nc -U`. `socat` sí viene en el sistema objetivo.
+- Plugin Lua: `_daemon_alive()` ahora consulta `/health` en lugar de
+  `io.open($SOCK, 'r')` que devuelve `ENXIO` sobre Unix sockets.
+- Plugin Lua: quitado `os.execute("sleep")` que era stall infinito.
+
+### Added
+- Documentación del plugin con la nueva ruta de transporte.
+
 ## [0.1.0] - 2026-07-21
 
 ### Added
