@@ -169,6 +169,29 @@ async fn dispatch(line: &str, state: &State) -> String {
                 ),
             }
         }
+        "/remotes-lines" => {
+            // Endpoint liviano: solo nombres, uno por línea, sin JSON.
+            // Pensado para clientes sin parser JSON (ej. plugin Lua básico).
+            let info = state.current().await;
+            let body: String = if info.remotes.is_empty() {
+                String::new()
+            } else {
+                info.remotes
+                    .iter()
+                    .map(|r| match &r.kind {
+                        Some(k) => format!("{}\t{}\n", r.name, k),
+                        None => format!("{}\n", r.name),
+                    })
+                    .collect()
+            };
+            // Cuerpo plain/text.
+            let len = body.len();
+            format!(
+                "HTTP/1.0 200 ok\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+                len = len,
+                body = body
+            )
+        }
         _ => make_response(
             404,
             "not found",
