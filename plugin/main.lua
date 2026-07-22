@@ -128,6 +128,51 @@ local function fail(s, ...)
   notify("error", "yazi-rclone", string.format(s, ...), 5)
 end
 
+-- Mapeo glifo por tipo de backend conocido en rclone.
+-- Si el kind no matchea, usamos (?) como genérico.
+local GLYPHS = {
+  -- cloud storage
+  ["onedrive"]          = "☁",
+  ["onedrive business"] = "☁",
+  ["drive"]             = "☁",
+  ["google drive"]      = "☁",
+  ["dropbox"]           = "☁",
+  ["mega"]              = "☁",
+  ["proton drive"]      = "☁",
+  ["box"]               = "☁",
+  ["pcloud"]            = "☁",
+  ["icloud"]            = "☁",
+  -- object storage
+  ["s3"]                = "⛁",
+  ["azure blob"]        = "⛁",
+  ["azurefiles"]        = "⛁",
+  ["b2"]                = "⛁",
+  ["backblaze b2"]      = "⛁",
+  ["gcs"]               = "⛁",
+  ["google cloud storage"] = "⛁",
+  ["oracle objectstorage"]= "⛁",
+  -- traditional file services
+  ["sftp"]              = "⌬",
+  ["ftp"]               = "⌬",
+  ["smb"]               = "⌬",
+  ["webdav"]            = "⌬",
+  ["http"]              = "⌬",
+  -- archivo / alias / local
+  ["alias"]             = "↪",
+  ["local"]             = "◊",
+}
+
+local function glyph_for(kind)
+  if not kind or kind == "" then return "?" end
+  local lower = kind:lower()
+  if GLYPHS[lower] then return GLYPHS[lower] end
+  -- prefix match: "s3 v2.0.2 ..." -> "⛁"
+  for prefix, g in pairs(GLYPHS) do
+    if lower:find(prefix, 1, true) == 1 then return g end
+  end
+  return "?"
+end
+
 -- ---------- comando principal -----------------------------------------------
 
 local function show_remotes()
@@ -153,7 +198,9 @@ local function show_remotes()
     local name, kind = ln:match("^([^\t]+)\t(.*)$")
     if not name then name = ln end
     n = n + 1
-    lines[#lines + 1] = string.format("  • %s%s", name, kind and (" [" .. kind .. "]") or "")
+    local g = glyph_for(kind)
+    local kind_str = kind and (" " .. kind) or ""
+    lines[#lines + 1] = string.format("  %s %s%s", g, name, kind_str)
   end
 
   if n == 0 then

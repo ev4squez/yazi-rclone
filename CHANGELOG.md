@@ -2,6 +2,23 @@
 
 Todas las versiones siguen [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-07-21
+
+### Added
+- Plugin Lua: glifos Unicode por tipo de remoto.
+    - ☁ para cloud (onedrive, google drive, dropbox, mega, icloud, box, etc.)
+    - ⛁ para object storage (s3, azure blob, b2, gcs, oracle)
+    - ⌬ para servicios tradicionales (sftp, ftp, smb, webdav, http)
+    - ↪ para alias, ◊ para local, ? como fallback
+- Plugin Lua: muestra el kind del remoto (ej. "onedriver onedrive") para
+  contexto.
+
+### Fixed
+- Daemon `rclone::parse_remote_line`: soportaba solo el formato antiguo
+  de rclone `[onedrive]` y devolvía `kind=None` para el formato nuevo
+  `<name>: <kind>`. Ahora parsea ambos formatos. Esto afecta a todos los
+  usuarios que tengan rclone v1.55+ con backends que devuelven tipo.
+
 ## [0.1.2] - 2026-07-21
 
 ### Fixed

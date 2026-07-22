@@ -102,22 +102,43 @@ pub fn detect() -> Result<RcloneInfo> {
 }
 
 fn parse_remote_line(line: &str) -> (String, Option<String>) {
-    // Formato `--long`: "remote:" seguido por metadata tipo "\tpath=/...\n[onedrive]".
-    // Conservador: nombre = lo que está antes del primer ':' en la primera
-    // palabra. Tipo: lo que esté entre corchetes en cualquier parte de la línea.
-    let name = line
-        .split_whitespace()
+    // rclone listremotes --long tiene DOS formatos según versión:
+    //
+    //   Formato A (v1.55+): "<name>: <kind>"  (2 tokens separados por \t o espacio)
+    //       ej: "onedriver:        onedrive"
+    //
+    //   Formato B (algunos builds): "<name>:\n\tpath=/...\n[<kind>]"
+    //       ej: "onedriver: \tpath=/... \n[onedrive]"
+    //
+    // Buscamos:
+    //   - nombre = primera palabra sin ":" al final
+    //   - kind   = segunda palabra que NO empiece con / o path=, o algo entre []
+    let mut parts = line.split_whitespace();
+    let name = parts
         .next()
         .and_then(|tok| tok.strip_suffix(':'))
         .unwrap_or("")
         .to_string();
 
-    let kind = line
-        .split('[')
-        .nth(1)
-        .and_then(|s| s.split(']').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let mut kind: Option<String> = None;
+    for tok in parts {
+        // Ignorar metadata tipo "path=/..." o ":/..."
+        if tok.starts_with("path=") || tok.starts_with(":") {
+            continue;
+        }
+        // Extraer contenido entre [ ] si los hay (formato B).
+        //   "[onedrive]"          -> "onedrive"
+        //   "something"           -> "something"
+        let inner = if tok.starts_with('[') {
+            tok.trim_start_matches('[').trim_end_matches(']')
+        } else {
+            tok
+        };
+        if !inner.is_empty() {
+            kind = Some(inner.to_string());
+            break;
+        }
+    }
 
     (name, kind)
 }
@@ -156,8 +177,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_with_kind() {
-        let (name, kind) = parse_remote_line("mi_drive: \tpath=/tmp/x  [onedrive]");
+    fn parse_with_kind_format_a() {
+        // Formato A: "name: kind" separado por whitespace.
+        // (rclone v1.74+ real output)
+        let (name, kind) = parse_remote_line("onedriver:        onedrive");
+        assert_eq!(name, "onedriver");
+        assert_eq!(kind, Some("onedrive".into()));
+    }
+
+    #[test]
+    fn parse_with_kind_format_b_brackets() {
+        // Formato B legacy con [kind].
+        let (name, kind) = parse_remote_line("mi_drive: path=/tmp/x  [onedrive]");
         assert_eq!(name, "mi_drive");
         assert_eq!(kind, Some("onedrive".into()));
     }
